@@ -26,6 +26,7 @@ eyre = "0.6.12"
 sonic-rs = "0.5.8"
 memchr = "2.8.0"
 aho-corasick = "1.1"
+regex = "1"
 serde = { version = "1.0.228", features = ["derive"] }
 flate2 = "1.1"
 zstd = "0.13"

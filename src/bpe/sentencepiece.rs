@@ -53,6 +53,13 @@ pub enum NormOp {
     CollapseSpaces { content: String },
     /// `Strip` Unicode whitespace.
     Strip { left: bool, right: bool },
+    /// `Replace` with a general regex pattern: every match becomes `content`.
+    ReplaceRegex {
+        regex: regex::Regex,
+        content: String,
+    },
+    /// `NFC` Unicode normalization.
+    Nfc,
     /// `Precompiled` charsmap (sentencepiece's nmt_nfkc and friends).
     Precompiled(PrecompiledCharsmap),
 }
@@ -344,6 +351,17 @@ impl SentencePieceBPE {
                 NormOp::CollapseSpaces { content } => {
                     if s.contains("  ") {
                         s = Cow::Owned(collapse_space_runs(&s, content));
+                    }
+                }
+                NormOp::ReplaceRegex { regex, content } => {
+                    if regex.is_match(&s) {
+                        s = Cow::Owned(regex.replace_all(&s, content.as_str()).into_owned());
+                    }
+                }
+                NormOp::Nfc => {
+                    let nfc = icu::normalizer::ComposingNormalizer::new_nfc();
+                    if !nfc.is_normalized(&s) {
+                        s = Cow::Owned(nfc.normalize(&s).into_owned());
                     }
                 }
                 NormOp::Strip { left, right } => {

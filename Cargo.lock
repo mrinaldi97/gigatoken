@@ -720,6 +720,7 @@ dependencies = [
  "pyo3",
  "rand",
  "rayon",
+ "regex",
  "rustc-hash",
  "serde",
  "simdutf",

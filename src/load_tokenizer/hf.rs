@@ -78,6 +78,8 @@ struct PreTokenizerJson {
     /// space Split).
     #[serde(default)]
     behavior: Option<String>,
+    #[serde(default)]
+    invert: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -258,10 +260,18 @@ fn read_tokenizer_json(path: impl AsRef<Path>) -> Result<TokenizerJson> {
 }
 
 /// Load a tokenizer from in-memory `tokenizer.json` contents, choosing the
-/// SentencePiece or ByteLevel BPE style from the model's `byte_fallback` flag.
+/// SentencePiece or ByteLevel BPE style.
+///
+/// SentencePiece style covers both `byte_fallback` models (Llama) and
+/// byte-grammar-only models (a Metaspace pre-tokenizer or a `Prepend`/`Precompiled`
+/// normalizer, e.g. Gettone) where characters absent from the vocab are
+/// dropped instead of falling back to bytes.
 pub fn load_hf_slice(data: &[u8]) -> Result<HfTokenizer> {
     let tj = parse_tokenizer_json(data)?;
-    if tj.model.byte_fallback {
+    if tj.model.byte_fallback
+        || pre_tokenizer_has_kind(&tj.pre_tokenizer, "Metaspace")
+        || normalizer_has_sentencepiece_op(&tj.normalizer)
+    {
         Ok(HfTokenizer::SentencePiece(build_sentencepiece(&tj)?))
     } else {
         Ok(HfTokenizer::Bpe(build_bpe(&tj)?))
@@ -282,10 +292,6 @@ fn build_sentencepiece(tj: &TokenizerJson) -> Result<SentencePieceBPE> {
         "Unsupported model type: {} (expected BPE)",
         tj.model.model_type
     );
-    ensure!(
-        tj.model.byte_fallback,
-        "Only byte_fallback tokenizers are supported"
-    );
 
     let hf_vocab = &tj.model.vocab;
     let hf_merges = &tj.model.merges;
@@ -299,10 +305,12 @@ fn build_sentencepiece(tj: &TokenizerJson) -> Result<SentencePieceBPE> {
 
     // Insert byte-fallback tokens first, then character tokens, so that
     // character tokens win in vocab_inv when both map to the same bytes.
+    // Without byte_fallback (e.g. Gettone) `<0xHH>` strings are ordinary text,
+    // not byte tokens.
     let mut byte_fallback_entries = Vec::new();
     let mut other_entries = Vec::new();
     for (tok_str, &id) in hf_vocab {
-        if parse_byte_fallback(tok_str).is_some() {
+        if tj.model.byte_fallback && parse_byte_fallback(tok_str).is_some() {
             byte_fallback_entries.push((tok_str, id));
         } else {
             other_entries.push((tok_str, id));
@@ -322,16 +330,20 @@ fn build_sentencepiece(tj: &TokenizerJson) -> Result<SentencePieceBPE> {
     // --- Extract byte-fallback token IDs -------------------------------------
 
     // Some vocabs omit byte tokens they never need (Gemma has literal `\t`
-    // pieces instead of `<0x09>`); those stay `None`.
+    // pieces instead of `<0x09>`); those stay `None`. Without byte_fallback
+    // every entry stays `None` and characters absent from the vocab are
+    // dropped, exactly like HF.
     let mut byte_fallback_ids = [None; 256];
-    for byte_val in 0u16..=255 {
-        let key = format!("<0x{:02X}>", byte_val);
-        byte_fallback_ids[byte_val as usize] = hf_vocab.get(&key).map(|&id| TokenId::from(id));
+    if tj.model.byte_fallback {
+        for byte_val in 0u16..=255 {
+            let key = format!("<0x{:02X}>", byte_val);
+            byte_fallback_ids[byte_val as usize] = hf_vocab.get(&key).map(|&id| TokenId::from(id));
+        }
+        ensure!(
+            byte_fallback_ids.iter().any(|id| id.is_some()),
+            "byte_fallback is set but the vocab has no <0xHH> byte tokens"
+        );
     }
-    ensure!(
-        byte_fallback_ids.iter().any(|id| id.is_some()),
-        "byte_fallback is set but the vocab has no <0xHH> byte tokens"
-    );
 
     // --- Build merge table (with explicit ranks) -----------------------------
 
@@ -370,7 +382,7 @@ fn build_sentencepiece(tj: &TokenizerJson) -> Result<SentencePieceBPE> {
     if let Some(n) = &tj.normalizer {
         parse_sp_normalizer(n, &mut norm_ops)?;
     }
-    let metaspace = parse_sp_metaspace(&tj.pre_tokenizer, &norm_ops)?;
+    let metaspace = parse_sp_metaspace(&tj.pre_tokenizer, &norm_ops, &tj.added_tokens)?;
 
     // --- Extract added tokens (for splitting before encoding) ----------------
 
@@ -464,13 +476,15 @@ fn parse_sp_normalizer(n: &NormalizerJson, out: &mut Vec<NormOp>) -> Result<()> 
                 Some(PatternJson {
                     regex: Some(re), ..
                 }) => {
-                    return Err(eyre::eyre!(
-                        "Unsupported Replace normalizer regex: {re:?} (only \" {{2,}}\" is supported)"
-                    ));
+                    let translated = translate_hf_regex(re);
+                    let regex = regex::Regex::new(&translated)
+                        .map_err(|e| eyre::eyre!("Invalid Replace normalizer regex {re:?}: {e}"))?;
+                    out.push(NormOp::ReplaceRegex { regex, content });
                 }
                 _ => return Err(eyre::eyre!("Replace normalizer without a pattern")),
             }
         }
+        "NFC" => out.push(NormOp::Nfc),
         "Strip" => out.push(NormOp::Strip {
             left: n.strip_left.unwrap_or(true),
             right: n.strip_right.unwrap_or(true),
@@ -498,15 +512,50 @@ fn parse_sp_normalizer(n: &NormalizerJson, out: &mut Vec<NormOp>) -> Result<()> 
     Ok(())
 }
 
+/// The `regex` crate understands `\U0001F600`, but the regex engine behind
+/// HuggingFace's `tokenizers` does not: it reads `\U` as a literal `U` and the
+/// digits as ordinary class characters, so the emoji ranges in a generated
+/// whitelist silently match nothing. Translate the escape to reproduce that
+/// behavior, otherwise a "remove everything except these ranges" normalizer
+/// keeps characters HF would drop.
+fn translate_hf_regex(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some('U') => {
+                    out.push('U');
+                    chars.next();
+                }
+                Some(&next) => {
+                    out.push('\\');
+                    out.push(next);
+                    chars.next();
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Translate a tokenizer.json `pre_tokenizer` into a [`Metaspace`] config.
 /// `None` (no pre-tokenizer, e.g. Llama 2) leaves spaces to the normalizer
 /// and lets merges cross word boundaries.
 ///
 /// `norm_ops`: the already-parsed normalizer ops, used to prove that a
 /// `Split` on a literal space is a no-op (gemma-3/4).
+///
+/// `added_tokens`: HF's AddedVocabulary splits these out *before* the
+/// pre-tokenizer, so an `Isolated` Split whose alternatives are exactly added
+/// tokens never changes the result and can be ignored (Gettone).
 fn parse_sp_metaspace(
     pre_tokenizer: &Option<PreTokenizerJson>,
     norm_ops: &[NormOp],
+    added_tokens: &[AddedToken],
 ) -> Result<Option<Metaspace>> {
     fn from_metaspace(pt: &PreTokenizerJson) -> Result<Metaspace> {
         ensure!(
@@ -532,15 +581,68 @@ fn parse_sp_metaspace(
         })
     }
 
+    /// Whether a `Split` regex is just an alternation of literals that are all
+    /// added tokens. Each alternative must be a literal (no unescaped regex
+    /// metacharacters) and equal an added token's content.
+    fn isolated_split_is_redundant(pt: &PreTokenizerJson, added_tokens: &[AddedToken]) -> bool {
+        if pt.behavior.as_deref() != Some("Isolated") || pt.invert.unwrap_or(false) {
+            return false;
+        }
+        let Some(PatternJson {
+            regex: Some(re), ..
+        }) = &pt.pattern
+        else {
+            return false;
+        };
+        let Some(inner) = re.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
+            return false;
+        };
+        inner.split('|').all(|alt| {
+            let Some(literal) = unescape_regex_literal(alt) else {
+                return false;
+            };
+            added_tokens.iter().any(|t| t.content == literal)
+        })
+    }
+
+    fn unescape_regex_literal(alt: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut chars = alt.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                out.push(chars.next()?);
+            } else if "|()[]{}.*+?^$".contains(c) {
+                return None;
+            } else {
+                out.push(c);
+            }
+        }
+        Some(out)
+    }
+
     let Some(pt) = pre_tokenizer else {
         return Ok(None);
     };
     match pt.kind.as_str() {
         "Metaspace" => Ok(Some(from_metaspace(pt)?)),
-        "Sequence"
-            if pt.pretokenizers.len() == 1 && pt.pretokenizers[0].kind == "Metaspace" =>
-        {
-            Ok(Some(from_metaspace(&pt.pretokenizers[0])?))
+        "Sequence" => {
+            let mut metaspace = None;
+            for child in &pt.pretokenizers {
+                match child.kind.as_str() {
+                    "Metaspace" => {
+                        ensure!(metaspace.is_none(), "Multiple Metaspace pre-tokenizers");
+                        metaspace = Some(from_metaspace(child)?);
+                    }
+                    "Split" if isolated_split_is_redundant(child, added_tokens) => {}
+                    other => {
+                        return Err(eyre::eyre!(
+                            "Unsupported pre_tokenizer type for SentencePiece tokenizers: \
+                             {other} (in a Sequence with Metaspace)"
+                        ));
+                    }
+                }
+            }
+            Ok(metaspace)
         }
         // gemma-3/4: `Split` on a literal " " with MergedWithPrevious. The
         // normalizer has already replaced every space with "\u{2581}", so
@@ -564,6 +666,25 @@ fn parse_sp_metaspace(
             "Unsupported pre_tokenizer type for SentencePiece tokenizers: {other}"
         )),
     }
+}
+
+/// Whether a pre-tokenizer (or any child of a Sequence) has the given kind.
+fn pre_tokenizer_has_kind(pre_tokenizer: &Option<PreTokenizerJson>, kind: &str) -> bool {
+    fn walk(pt: &PreTokenizerJson, kind: &str) -> bool {
+        pt.kind == kind || pt.pretokenizers.iter().any(|c| walk(c, kind))
+    }
+    pre_tokenizer.as_ref().is_some_and(|pt| walk(pt, kind))
+}
+
+/// Whether the normalizer contains a SentencePiece-only op (`Prepend` or
+/// `Precompiled`), which marks a tokenizer as the SentencePiece style even
+/// without `byte_fallback`.
+fn normalizer_has_sentencepiece_op(normalizer: &Option<NormalizerJson>) -> bool {
+    fn walk(n: &NormalizerJson) -> bool {
+        matches!(n.kind.as_str(), "Prepend" | "Precompiled")
+            || n.normalizers.iter().any(walk)
+    }
+    normalizer.as_ref().is_some_and(walk)
 }
 
 // ---------------------------------------------------------------------------
@@ -789,6 +910,58 @@ fn build_bpe(tj: &TokenizerJson) -> Result<bpe::tiktoken::Tokenizer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gettone-shaped tokenizer: non-byte-fallback BPE with Metaspace, a
+    /// regex normalizer and a Split that only isolates added tokens.
+    fn gettone_like_json() -> Vec<u8> {
+        br#"{
+            "model": {
+                "type": "BPE", "byte_fallback": false, "ignore_merges": false,
+                "vocab": {"[UNK]": 0, "\u2581": 1, "a": 2, "b": 3, "c": 4,
+                          "\u2581a": 5, "ab": 6, "\u2581ab": 7, "[P]": 8, "[T]": 9},
+                "merges": [["\u2581", "a"], ["a", "b"], ["\u2581a", "b"]]
+            },
+            "added_tokens": [
+                {"id": 8, "content": "[P]", "normalized": false, "special": true,
+                 "lstrip": false, "rstrip": false, "single_word": false},
+                {"id": 9, "content": "[T]", "normalized": false, "special": true,
+                 "lstrip": false, "rstrip": false, "single_word": false}
+            ],
+            "normalizer": {"type": "Sequence", "normalizers": [
+                {"type": "Replace", "pattern": {"Regex": "[^ab\u2581 \\u0000-\\u007F]"}, "content": ""},
+                {"type": "NFC"}
+            ]},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "(\\[P\\]|\\[T\\])"},
+                 "behavior": "Isolated", "invert": false},
+                {"type": "Metaspace", "replacement": "\u2581",
+                 "prepend_scheme": "always", "split": true}
+            ]}
+        }"#
+        .to_vec()
+    }
+
+    #[test]
+    fn test_non_byte_fallback_sentencepiece() {
+        fn ids(ids: &[u32]) -> Vec<TokenId> {
+            ids.iter().copied().map(TokenId::from).collect()
+        }
+        let tok = match load_hf_slice(&gettone_like_json()).unwrap() {
+            HfTokenizer::SentencePiece(tok) => tok,
+            HfTokenizer::Bpe(_) => panic!("expected the SentencePiece backend"),
+        };
+        assert_eq!(tok.encode_raw("ab cab"), ids(&[7, 1, 4, 6]));
+        assert_eq!(tok.encode_raw("a[P]b"), ids(&[5, 8, 1, 3]));
+        // Characters removed by the normalizer never reach the model.
+        assert_eq!(tok.encode_raw("a\u{1F600}b"), ids(&[7]));
+    }
+
+    #[test]
+    fn test_translate_hf_regex() {
+        assert_eq!(translate_hf_regex(r"a\U0001F600b"), "aU0001F600b");
+        assert_eq!(translate_hf_regex(r"a\\Ub"), r"a\\Ub");
+        assert_eq!(translate_hf_regex(r"\u0001F600"), r"\u0001F600");
+    }
 
     #[test]
     fn test_token_str_to_bytes() {
